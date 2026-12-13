@@ -39,6 +39,7 @@ constexpr int64_t kViewEveryUs = 20000;
 // booting restarts, and the bootloader goes back to the previous one.
 constexpr int64_t kTrialUs = 60000000;
 bool rhActive = false;
+bool hostMirror(const uint8_t* data, size_t len);   // Bluetooth bridge, below
 
 struct UartIo : node::Io {
     bool echo = false;
@@ -313,6 +314,7 @@ void begin(node::RadioPort* radio, bool radioOk) {
     core->setIdentity(version, plus ? plus : "?");
     rh.setIdentity(version, plus ? plus : "ESP32-C5");
     hostlink::setByteHandler(usbByte);
+    hostlink::setMirror(hostMirror);
     esp_ota_img_states_t state;
     onTrial = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
               state == ESP_OTA_IMG_PENDING_VERIFY;
@@ -321,13 +323,53 @@ void begin(node::RadioPort* radio, bool radioOk) {
     core->boot(nowUs(), storedGain > mx ? mx : storedGain, radioOk);
 }
 
+namespace {
+// Bluetooth bridge: a line starting with '~' at the start of a line is a USB
+// console line from the bridge's phone, not S3 protocol. The S3 never sends '~'.
+bool hostLine = false, lineStart = true;
+char hostBuf[160];
+size_t hostLen = 0;
+bool hostByte(uint8_t c) {
+    if (hostLine) {
+        if (c == '\n' || c == '\r') {
+            hostLine = false;
+            lineStart = true;
+            hostlink::uartLine(hostBuf, hostLen);
+        } else if (hostLen < sizeof hostBuf) {
+            hostBuf[hostLen++] = (char)c;
+        }
+        return true;
+    }
+    if (lineStart && c == '~' && !isActive) {
+        hostLine = true;
+        hostLen = 0;
+        return true;
+    }
+    lineStart = c == '\n' || c == '\r';
+    return false;
+}
+// The UART half of the host link. Never blocks: no room, no frame.
+bool hostMirror(const uint8_t* data, size_t len) {
+    if (isActive || rhActive) return false;
+    size_t room = 0;
+    if (uart_get_tx_buffer_free_size(kUart, &room) != ESP_OK || room < len) return false;
+    return uart_write_bytes(kUart, data, len) == (int)len;
+}
+}  // namespace
+
 void poll() {
     // The length check is a lot cheaper than a read that finds nothing, and
     // this runs once per ~1 ms scan cycle.
-    if (!io.rxPending()) return;
+    size_t pending = 0;
+    uart_get_buffered_data_len(kUart, &pending);
+    if (!pending) return;
     uint8_t buf[128];
     int n;
     while ((n = uart_read_bytes(kUart, buf, sizeof buf, 0)) > 0) {
+        int keep = 0;   // S3 bytes left after the bridge's lines are taken out
+        for (int i = 0; i < n; ++i)
+            if (!hostByte(buf[i])) buf[keep++] = buf[i];
+        n = keep;
         if (rhActive) continue;
         if (!enabled) continue;
         uint32_t before = core->reader.good;
@@ -345,6 +387,8 @@ namespace { uint32_t relayCount = 0; }
 
 bool relay(const uint8_t* data, size_t len) {
     if (isActive || !len) return false;
+    // With the Bluetooth bridge the same TX also carries host frames: the
+    // relayed bytes are MSP frames ('$X'), which the bridge tells apart.
     uart_write_bytes(kUart, data, len);
     relayCount += len;
     return true;

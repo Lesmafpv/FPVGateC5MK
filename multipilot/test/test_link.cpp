@@ -7,6 +7,10 @@
 #include <string.h>
 #include <vector>
 #include "driver/usb_serial_jtag.h"
+#include "esp_timer.h"
+#include "frame.h"
+
+int64_t stubNowUs = 1000000;
 
 static std::deque<uint8_t> input;
 static std::vector<uint8_t> output;   // written, not yet read by the host
@@ -51,6 +55,67 @@ static bool handleByte(uint8_t byte) {
     }
     rh.feed(byte, 1000);
     return true;
+}
+// The Bluetooth bridge's UART: what the mirror writer received, and its room.
+static std::vector<uint8_t> uartOut;
+static size_t uartRoom = 4096;
+static bool mirrorWrite(const uint8_t* data, size_t size) {
+    if (size > uartRoom) return false;
+    uartOut.insert(uartOut.end(), data, data + size);
+    return true;
+}
+static void uartHostTests() {
+    hostlink::setMirror(mirrorWrite);
+    uartOut.clear();
+    // No '~' line yet: nothing goes to the UART.
+    assert(!hostlink::uartHostActive());
+    hostlink::say("hello\n");
+    assert(uartOut.empty());
+    // A bridge line is queued for the console and wakes the UART host.
+    hostlink::uartLine("status", 6);
+    assert(hostlink::uartHostActive());
+    const char* line = hostlink::pollLine();
+    assert(line && !strcmp(line, "status"));
+    assert(hostlink::pollLine() == nullptr);
+    // Replies are framed exactly as on USB.
+    hostlink::say("ok\n");
+    assert(uartOut.size() == 3 + mp::kFrameOverhead);
+    assert(uartOut[0] == mp::kSync0 && uartOut[1] == mp::kSync1 && uartOut[2] == mp::kTypeText);
+    // Lines queue in order, at most four; the rest are dropped.
+    for (int i = 0; i < 6; ++i) {
+        char t[8];
+        snprintf(t, sizeof t, "n %d", 64 * (i + 1));
+        hostlink::uartLine(t, strlen(t));
+    }
+    for (int i = 0; i < 4; ++i) {
+        char t[8];
+        snprintf(t, sizeof t, "n %d", 64 * (i + 1));
+        line = hostlink::pollLine();
+        assert(line && !strcmp(line, t));
+    }
+    assert(hostlink::pollLine() == nullptr);
+    // No room on the UART: the frame is dropped and counted, never blocks.
+    uint32_t before = hostlink::drops();
+    uartRoom = 3;
+    uartOut.clear();
+    // (USB is still open in these tests: it gets the frame, the UART doesn't.)
+    output.clear();
+    assert(hostlink::send(mp::kTypeText, "x", 1));
+    assert(uartOut.empty() && output.size() == 1 + mp::kFrameOverhead && hostlink::drops() == before);
+    uartRoom = 4096;
+    // Keepalives ("~" alone) keep it up; silence ends it.
+    stubNowUs += (int64_t)(hostlink::kUartHostMs - 100) * 1000;
+    hostlink::uartLine("", 0);
+    assert(hostlink::pollLine() == nullptr);
+    stubNowUs += (int64_t)(hostlink::kUartHostMs - 100) * 1000;
+    assert(hostlink::uartHostActive());
+    stubNowUs += 200 * 1000;
+    assert(!hostlink::uartHostActive());
+    uartOut.clear();
+    hostlink::say("gone\n");
+    assert(uartOut.empty());
+    hostlink::setMirror(nullptr);
+    puts("UART host (Bluetooth bridge): 7 scenarios passed");
 }
 static void reset() {
     input.clear();
@@ -137,4 +202,5 @@ int main() {
     line = hostlink::pollLine();
     assert(line && !strcmp(line, "scan on"));
     puts("USB line parser: 11 scenarios passed");
+    uartHostTests();
 }

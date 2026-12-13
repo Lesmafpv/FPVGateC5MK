@@ -27,6 +27,16 @@ bool sendRaw(const uint8_t* data, size_t size);
 // byte handler had USB, and that ended its session.
 void pushLine(const char* line);
 
+// Second host on the link UART (a XIAO ESP32-S3 Bluetooth bridge). Lines the
+// bridge sends with a '~' prefix are handed in by nodelink; each one (an empty
+// "~" is a keepalive) keeps the UART host alive for kUartHostMs. While it is,
+// every frame is also written to the UART through the mirror writer, which
+// must not block and returns false when it has no room (the frame is dropped).
+constexpr int kUartHostMs = 3000;
+void setMirror(bool (*writer)(const uint8_t*, size_t));
+void uartLine(const char* text, size_t len);
+bool uartHostActive();
+
 }  // namespace hostlink
 
 #endif
